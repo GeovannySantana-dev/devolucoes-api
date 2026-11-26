@@ -110,6 +110,17 @@ class Settings(BaseSettings):
     # Filial (MS, conta 2 do Olist): recebe as peças de revenda por transferência da matriz (SP)
     olist_filial_api_token: str = ""
     olist_filial_deposit: str = "Geral"  # depósito da conta 2 onde entram as peças transferidas
+    transfer_unit_value: float = 40.0  # valor por peça nas NFs de transferência SP <-> MS (o mesmo da nota da produção)
+    # NF de transferência dos lotes: off | draft (o app cria o rascunho no Olist da conta que envia)
+    transfer_invoice_mode: str = "draft"
+    transfer_auto_emit: bool = False  # True: a rotina emite o rascunho depois de conferir itens, CFOP e NCM
+    transfer_natureza_ida: str = "Transferência de Mercadorias"  # conta 1, CFOP 6.901 (orientação do contador)
+    transfer_natureza_volta: str = "Transferência de produção do estabelecimento"  # conta 2, CFOP 6.151
+    transfer_cfop_ida: str = "6901"
+    transfer_cfop_volta: str = "6151"
+    # Importar a NF autorizada como entrada na conta de destino (XML). Desligado: no lote 1 o Olist lançou o estoque
+    # da nota importada como saída, apesar de lancar_estoque=N
+    transfer_dest_entry: bool = False
 
     # Retorno de mercadoria não entregue ao destinatário
     olist_natureza_undelivered: str = "Retorno de mercadoria nao entregue ao destinatario"

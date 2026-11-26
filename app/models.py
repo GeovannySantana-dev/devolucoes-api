@@ -357,11 +357,29 @@ class TransferBatch(Base):
     ms_stock_posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ms_stock_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     sp_stock_posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # A NF de transferência importada (pelo XML, sem estoque) como entrada na conta de destino
+    dest_entry_id: Mapped[str | None] = mapped_column(Text)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _created_at()
 
     returns: Mapped[list[Return]] = relationship(foreign_keys="Return.transfer_batch_id")
-    back_returns: Mapped[list[Return]] = relationship(foreign_keys="Return.back_batch_id")
+    # Volta: cada peça bipada (por unidade). returns.back_batch_id ficou do vínculo antigo, por devolução inteira.
+    back_pieces: Mapped[list["BackBatchPiece"]] = relationship(
+        back_populates="batch", order_by="BackBatchPiece.created_at", cascade="all, delete-orphan")
+
+
+class BackBatchPiece(Base):
+    """Uma peça bipada no lote de volta MS -> SP: uma unidade de um item devolvido."""
+
+    __tablename__ = "back_batch_pieces"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    batch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("transfer_batches.id", ondelete="CASCADE"))
+    return_item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("return_items.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = _created_at()
+
+    batch: Mapped[TransferBatch] = relationship(back_populates="back_pieces")
+    item: Mapped[ReturnItem] = relationship()
 
 
 class OperatorEvent(Base):

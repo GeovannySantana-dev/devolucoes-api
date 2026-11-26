@@ -12,6 +12,7 @@ from ..enums import EventType, ItemCondition, ReturnKind, ReturnStatus, ReturnTy
 from ..models import Return, ReturnEvent, ReturnMedia
 from . import erp
 from .costs import compute_costs
+from .sync import effective_status
 
 
 # Motivos de defeito aceitos (os nomes para a tela ficam em ui/labels.py, DEFECT_REASON)
@@ -67,6 +68,11 @@ def receive_return(
 
     ret.received_at = datetime.now(UTC)
     ret.received_by = actor
+    status = effective_status(ret, ret.status)  # Shopee em "aguardando envio": a peça chegou, pode responder
+    if status != ret.status:
+        ret.events.append(ReturnEvent(event_type=EventType.STATUS_CHANGED, source="api", actor=actor,
+                                      from_status=ret.status, to_status=status))
+        ret.status = status
     ret.inspection_notes = notes
     ret.item_condition = condition
     ret.defect_reason = defect_reason if condition == ItemCondition.DEFECT else None

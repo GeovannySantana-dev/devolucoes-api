@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..security import require_api_key
-from ..services import erp
+from ..services import erp, transfers
 from ..services.alerts import run_alerts
 from ..services.backup import run_daily_backup
 from ..services.camera import process_pending_clips
@@ -72,6 +72,7 @@ def run_jobs(db: Session = Depends(get_db)):
         _step(results, "olist_rascunhos", lambda: erp.create_pending_invoices(db))  # conferidas sem NF
         _step(results, "olist_autorizar", lambda: erp.emit_checked_drafts(db))  # confere e autoriza
         _step(results, "olist_invoices", lambda: erp.check_invoices(db))
+        _step(results, "lotes_nf", lambda: transfers.process_transfer_invoices(db))  # NF dos lotes SP <-> MS
         if s.olist_import_undelivered:
             _step(results, "olist_undelivered", lambda: erp.import_undelivered(db))
     _step(results, "ip", lambda: check_public_ip(db))  # IP de internet mudou? (lista branca da Shein)

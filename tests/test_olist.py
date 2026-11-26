@@ -8,7 +8,7 @@ import pytest
 from app.config import get_settings
 from app.erp.olist import OlistClient, OlistError, invoice_state, is_undelivered
 from app.models import Return, ReturnItem
-from app.services.erp import ErpError, build_return_invoice, classify
+from app.services.erp import ErpError, build_return_invoice, classify, fill_missing_skus
 
 RULES = [
     ("defeito", "defect", 10),
@@ -694,3 +694,175 @@ def test_stock_not_posted_twice_for_shared_invoice(monkeypatch):
              erp_last_error="x")
     erp.post_stock(NS(commit=lambda: None, scalar=lambda q: 0), ret)
     assert ret.erp_stock_status == "external" and ret.erp_last_error is None
+
+
+def test_missing_sku_completed_only_when_unambiguous():
+    one = {"itens": [{"item": {"codigo": "VA-LISTRADO-M", "quantidade": "1"}}]}
+    ret = _return(items=((None, 1),))
+    assert fill_missing_skus(ret, one) == [("", "VA-LISTRADO-M")] and ret.items[0].seller_sku == "VA-LISTRADO-M"
+    ret = _return(items=(("VA-LISTRADO", 1),))
+    assert fill_missing_skus(ret, one) == [("VA-LISTRADO", "VA-LISTRADO-M")]
+    # venda com dois produtos: item sem SKU continua sem
+    ret = _return(items=((None, 1),))
+    assert fill_missing_skus(ret, SALE_INVOICE) == [] and ret.items[0].seller_sku is None
+    # duas variações do SKU pai na venda: não escolhe
+    two = {"itens": [{"item": {"codigo": "VA-LISTRADO-M"}}, {"item": {"codigo": "VA-LISTRADO-G"}}]}
+    ret = _return(items=(("VA-LISTRADO", 1),))
+    assert fill_missing_skus(ret, two) == [] and ret.items[0].seller_sku == "VA-LISTRADO"
+    # anúncio com SKU antigo, venda de um produto só
+    ret = _return(items=(("VA-LISTRADO", 1),))
+    assert fill_missing_skus(ret, {"itens": [{"item": {"codigo": "VCA-PRETLIS-G"}}]}) == [("VA-LISTRADO", "VCA-PRETLIS-G")]
+    # SKU certo não muda
+    assert fill_missing_skus(_return(), SALE_INVOICE) == []
+
+
+def _xml_zip(tmp_path, monkeypatch, files):
+    import zipfile
+
+    from app.erp import nfe_xml
+    from app.services import erp
+
+    z = tmp_path / "vendas.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for name, xml in files.items():
+            f.writestr(name, xml)
+    nfe_xml._index.cache_clear()
+    nfe_xml._order_index.cache_clear()
+    s = get_settings().model_copy(update={"olist_sale_xml_zips": str(z)})
+    monkeypatch.setattr(erp, "get_settings", lambda: s)
+
+
+def _with_order(xml, order):
+    return xml.replace("</infNFe>", f"<compra><xPed>{order}</xPed></compra></infNFe>")
+
+
+class _NoOrderClient:
+    def __init__(self, sale_invoices=()):
+        self.sale_invoices = list(sale_invoices)
+
+    def find_order_by_ecommerce_number(self, number):
+        return None
+
+    def find_sale_invoices_by_ecommerce(self, number):
+        return self.sale_invoices
+
+    def get_invoice(self, invoice_id):
+        return {"chave_acesso": "4" * 44}
+
+
+def test_order_missing_but_sale_invoice_in_olist_is_linked_by_invoice(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app.services import erp
+
+    client = _NoOrderClient([{"id": "300000004", "numero": "100114", "situacao": "6"},
+                             {"id": "1", "numero": "100113", "situacao": "2"}])  # cancelada não conta
+    ret = NS(external_order_id="2610312EXEMPL3", raw={}, events=[], erp_sale_invoice_key=None,
+             erp_sale_invoice_id=None, erp_last_error="x")
+    erp.link_return(NS(commit=lambda: None), ret, client)
+    assert (ret.erp_sale_invoice_id, ret.erp_sale_invoice_key, ret.erp_last_error) == ("300000004", "4" * 44, None)
+
+    two = _NoOrderClient([{"id": "1", "numero": "1", "situacao": "6"}, {"id": "2", "numero": "2", "situacao": "6"}])
+    ret = NS(external_order_id="P", raw={}, events=[], erp_sale_invoice_key=None, erp_sale_invoice_id=None)
+    with pytest.raises(erp.ErpError, match="2 NFs de venda autorizadas"):
+        erp.link_return(NS(commit=lambda: None), ret, two)
+
+
+def test_order_deleted_from_olist_is_linked_by_saved_xml(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app.services import erp
+
+    key = "35261012345678000190550040001001031636023217"
+    _xml_zip(tmp_path, monkeypatch, {f"{key}-nfe.xml": _with_order(SALE_XML, "GSH19T00EXEMPL")})
+    ret = NS(external_order_id="GSH19T00EXEMPL", raw={}, events=[], erp_sale_invoice_key=None,
+             erp_sale_invoice_id=None, erp_last_error="Pedido GSH19T00EXEMPL não encontrado no Olist")
+    erp.link_return(NS(commit=lambda: None), ret, _NoOrderClient())
+    assert ret.erp_sale_invoice_key == key and ret.erp_sale_invoice_id is None and ret.erp_last_error is None
+
+    other = NS(external_order_id="OUTRO", raw={}, events=[], erp_sale_invoice_key=None)
+    with pytest.raises(erp.ErpError, match="não encontrado"):
+        erp.link_return(NS(commit=lambda: None), other, _NoOrderClient())
+
+
+def test_order_with_two_saved_sale_xmls_stops(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app.services import erp
+
+    k1, k2 = "35261012345678000190550040001001031636023217", "35261012345678000190550040001001041636023218"
+    _xml_zip(tmp_path, monkeypatch, {f"{k1}-nfe.xml": _with_order(SALE_XML, "P9"),
+                                     f"{k2}-nfe.xml": _with_order(SALE_XML.replace(k1, k2), "P9")})
+    ret = NS(external_order_id="P9", raw={}, events=[], erp_sale_invoice_key=None)
+    with pytest.raises(erp.ErpError, match="2 NFs de venda"):
+        erp.link_return(NS(commit=lambda: None), ret, _NoOrderClient())
+    assert ret.erp_sale_invoice_key is None
+
+
+def test_reviewed_other_purchase_no_longer_stops(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app.services import erp
+
+    monkeypatch.setattr(erp, "_event", lambda *a, **k: None)
+    client = _EntryClient([{"id": "9", "numero": "100107", "situacao": "6"},
+                           {"id": "8", "numero": "100110", "situacao": "6"}], False, ("SKU0",))
+    ret = NS(items=[NS(seller_sku="SKU0")], erp_sale_invoice_key="3" * 44, external_order_id="P1",
+             events=[NS(payload={erp.OTHER_PURCHASE: ["100107"]})])
+    sale = {"cliente": {"cpf_cnpj": "123.456.789-09"}}
+    # Só a nota conferida é ignorada: outra nota suspeita continua parando
+    with pytest.raises(erp.ErpError, match=r"\(100110\)"):
+        erp._link_entry_invoice_of_sale(NS(commit=lambda: None), ret, client, sale, "Ana")
+    ret.events.append(NS(payload={erp.OTHER_PURCHASE: ["100110"]}))
+    assert erp._link_entry_invoice_of_sale(NS(commit=lambda: None), ret, client, sale, "Ana") is False
+
+
+def test_release_other_purchase_records_who_and_which(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from app.services import erp
+
+    ret = NS(events=[], erp_last_error="O cliente já tem NF de devolução com a mesma peça para outra venda "
+                                       "(100111, 100112). Confira no Olist antes de emitir")
+    assert erp.release_other_purchase(NS(commit=lambda: None), ret, "Gestor") == ["100111", "100112"]
+    assert ret.erp_last_error is None
+    assert erp._reviewed_other_purchases(ret) == {"100111", "100112"}
+    assert ret.events[0].actor == "Gestor"
+
+    with pytest.raises(erp.ErpError):  # sem a trava, nada a liberar
+        erp.release_other_purchase(NS(commit=lambda: None), NS(events=[], erp_last_error="outro erro"), "Gestor")
+
+
+def test_only_manager_can_release_other_purchase():
+    from app.services.users import PERMISSIONS
+
+    assert "erp_review" in PERMISSIONS["gestor"] and "erp_review" not in PERMISSIONS["operador"]
+
+
+def test_storage_full_keeps_return_in_queue_and_stops_the_round(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.services import erp
+
+    rets = [NS(id=1), NS(id=2), NS(id=3)]
+    stmts = []
+    db = NS(scalars=lambda stmt: stmts.append(stmt) or NS(all=lambda: rets), rollback=lambda: None,
+            commit=lambda: None)
+    s = get_settings().model_copy(update={"olist_invoice_mode": "draft"})
+    monkeypatch.setattr(erp, "get_settings", lambda: s)
+    monkeypatch.setattr(erp.time, "sleep", lambda x: None)
+    monkeypatch.setattr(erp, "_record_error", lambda db, ret, exc: None)
+    tried = []
+
+    def create(db, ret, actor):
+        tried.append(ret.id)
+        if ret.id == 2:
+            raise erp.OlistError("Olist erro 7: O seu espaço de armazenamento foi excedido", 7)
+
+    monkeypatch.setattr(erp, "create_return_invoice", create)
+    assert erp.create_pending_invoices(db) == {"criadas": 1, "erros": 1, "espaco_cheio": 1}
+    assert tried == [1, 2]  # parou: a 3 daria o mesmo erro
+    sql = str(stmts[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "%erro 7%" in sql and "%erro 6%" in sql  # volta na próxima rodada

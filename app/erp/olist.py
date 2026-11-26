@@ -60,7 +60,10 @@ class OlistClient:
                 time.sleep(2**attempt)
                 continue
 
-            ret = resp.json().get("retorno", {})
+            try:
+                ret = resp.json().get("retorno", {})
+            except ValueError as exc:
+                raise OlistError(f"Olist respondeu fora do padrão (HTTP {resp.status_code}): {resp.text[:150]}") from exc
             if ret.get("status") == "OK":
                 return ret
 
@@ -144,6 +147,11 @@ class OlistClient:
         ret = self.call("notas.fiscais.pesquisa.php", numero=numero, tipoNota="S")
         return [n["nota_fiscal"] for n in (ret or {}).get("notas_fiscais") or []]
 
+    def find_sale_invoices_by_ecommerce(self, numero_ecommerce: str) -> list[dict[str, Any]]:
+        """Notas de saída (venda) do pedido do marketplace: a nota pode existir mesmo com o pedido apagado."""
+        ret = self.call("notas.fiscais.pesquisa.php", numeroEcommerce=numero_ecommerce, tipoNota="S")
+        return [n["nota_fiscal"] for n in (ret or {}).get("notas_fiscais") or []]
+
     def get_order(self, order_id: str) -> dict[str, Any]:
         ret = self.call("pedido.obter.php", id=order_id)
         if not ret:
@@ -189,6 +197,25 @@ class OlistClient:
             if attempt < self.max_retries:
                 time.sleep(10 * attempt)
         raise OlistError(f"XML da nota {invoice_id} indisponível; não dá para conferir a referência à venda")
+
+    def get_invoice_xml(self, invoice_id: str) -> str:
+        """O XML da nota autorizada (nfeProc, com o protocolo da Sefaz). O endpoint não responde em JSON."""
+        for attempt in range(1, self.max_retries + 1):
+            resp = self.http.post(
+                f"{self.base_url}/nota.fiscal.obter.xml.php", data={"token": self.token, "id": str(invoice_id)}
+            )
+            for text in (resp.text, html.unescape(resp.text)):
+                i, j = text.find("<nfeProc"), text.find("</nfeProc>")
+                if i >= 0 and j > i:
+                    return text[i:j + len("</nfeProc>")]
+            if attempt < self.max_retries:
+                time.sleep(10 * attempt)
+        raise OlistError(f"XML da nota {invoice_id} indisponível")
+
+    def import_invoice_xml(self, xml: str, post_stock: bool = False) -> dict[str, Any]:
+        """Inclui nesta conta a nota de outra empresa (entrada) pelo XML. Sem lançar estoque, por padrão."""
+        # A documentação diz nota.fiscal.incluir.xml.php, mas esse endereço dá 404; o que existe é incluir.nota.xml.php
+        return self.call("incluir.nota.xml.php", xml=xml, lancar_estoque="S" if post_stock else "N") or {}
 
     def create_invoice(self, nota_fiscal: dict[str, Any]) -> dict[str, Any]:
         ret = self.call(

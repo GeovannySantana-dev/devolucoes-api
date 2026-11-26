@@ -100,10 +100,10 @@ def test_no_email_configured_only_reports():
 def test_public_ip_change_is_reported():
     db = _DB([])
     s = get_settings()
-    assert health.check_public_ip(db, s, fetch=lambda: "187.89.138.104") == {"ip": "187.89.138.104"}  # 1ª vez só guarda
-    assert health.check_public_ip(db, s, fetch=lambda: "187.89.138.104\n") == {"ip": "187.89.138.104"}
+    assert health.check_public_ip(db, s, fetch=lambda: "203.0.113.10") == {"ip": "203.0.113.10"}  # 1ª vez só guarda
+    assert health.check_public_ip(db, s, fetch=lambda: "203.0.113.10\n") == {"ip": "203.0.113.10"}
     out = health.check_public_ip(db, s, fetch=lambda: "177.10.20.30")
-    assert out == {"ip": "177.10.20.30", "changed_from": "187.89.138.104"}
+    assert out == {"ip": "177.10.20.30", "changed_from": "203.0.113.10"}
     problems = health.find_problems(db, {"ip": {"ok": True, "result": out}}, NOW)
     assert any(k == "ip:177.10.20.30" and "lista branca" in d for k, d in problems)
 

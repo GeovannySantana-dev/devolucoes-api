@@ -782,6 +782,20 @@ def reject(
 
 # ---------- Olist ----------
 
+@router.post("/devolucoes/{return_id}/olist/liberar-outra-compra")
+def olist_release_other_purchase(
+    return_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)
+):
+    _require(user, "erp_review")
+    ret = _load(db, return_id)
+    try:
+        numbers = erp.release_other_purchase(db, ret, user.actor)
+    except erp.ErpError as exc:
+        db.rollback()
+        return _back(_detail_url(ret), erro=f"Olist: {exc}")
+    return _back(_detail_url(ret), ok=f"Liberada: a NF {', '.join(numbers)} é de outra compra. A rotina gera a nota")
+
+
 @router.post("/devolucoes/{return_id}/olist/{acao}")
 def olist_action(return_id: uuid.UUID, acao: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     _require(user, "erp")
@@ -819,11 +833,10 @@ def batches_page(request: Request, user: User = Depends(current_user), db: Sessi
                           .order_by(TransferBatch.number.desc()).limit(30)).all()
 
     back = transfers.current_back_batch(db)
-    in_ms = transfers.in_ms(db)
     return _render(request, "lotes.html", user, ready=ready, rows=transfers.summarize(ready),
                    waiting=transfers.waiting_invoice(db), batches=recent(transfers.TO_MS),
-                   back=back, back_rows=transfers.summarize(list(back.back_returns)) if back else [],
-                   in_ms_rows=transfers.summarize(in_ms), back_batches=recent(transfers.TO_SP),
+                   back=back, back_rows=transfers.back_rows(back) if back else [],
+                   in_ms_rows=transfers.ms_rows(db), back_batches=recent(transfers.TO_SP),
                    filial_ok=bool(get_settings().olist_filial_api_token))
 
 
@@ -834,8 +847,8 @@ def batches_close(user: User = Depends(current_user), db: Session = Depends(get_
         batch = transfers.close_batch(db, user.actor)
     except transfers.TransferError as exc:
         return _back("/app/lotes", erro=str(exc))
-    return _back("/app/lotes", ok=f"Lote {batch.number} fechado com {batch.pieces} peças. Emita a NF de transferência "
-                                  "no Olist e informe o número no lote.")
+    return _back("/app/lotes", ok=f"Lote {batch.number} fechado com {batch.pieces} peças. Em alguns minutos a NF de "
+                                  "transferência aparece em rascunho na conta 1 do Olist: confira e emita sem lançar estoque.")
 
 
 def _batch(db: Session, batch_id: uuid.UUID) -> TransferBatch:
@@ -885,8 +898,12 @@ def losses_excel(mes: str = "", user: User = Depends(current_user), db: Session 
 def batches_excel(batch_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)):
     _require(user, "erp")
     batch = _batch(db, batch_id)
-    rets = list(batch.back_returns if batch.direction == transfers.TO_SP else batch.returns)
-    content = excel.build_transfer_xlsx(batch.number, transfers.summarize(rets), rets)
+    if batch.direction == transfers.TO_SP:
+        rows, rets = transfers.back_rows(batch), transfers.back_returns(batch)
+    else:
+        rets = list(batch.returns)
+        rows = transfers.summarize(rets)
+    content = excel.build_transfer_xlsx(batch.number, rows, rets)
     return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="lote-transferencia-{batch.number}.xlsx"'})
 
@@ -937,19 +954,19 @@ def back_scan(batch_id: uuid.UUID, codigo: str = Form(""), user: User = Depends(
     _require(user, "erp")
     batch = _batch(db, batch_id)
     try:
-        ret = transfers.scan(db, batch, codigo)
+        piece = transfers.scan(db, batch, codigo)
     except transfers.TransferError as exc:
         return _back_lotes(erro=str(exc))
-    sku = ", ".join((i.seller_sku or "") for i in ret.items)
-    return _back_lotes(ok=f"{sku} bipada (pedido {ret.external_order_id}) · {batch.pieces} peças no lote")
+    return _back_lotes(ok=f"{piece.item.seller_sku} bipada (pedido {piece.item.ret.external_order_id}) · "
+                          f"{batch.pieces} peças no lote")
 
 
 @router.post("/lotes/volta/{batch_id}/remover")
-def back_unscan(batch_id: uuid.UUID, devolucao: str = Form(...), user: User = Depends(current_user),
+def back_unscan(batch_id: uuid.UUID, peca: str = Form(...), user: User = Depends(current_user),
                 db: Session = Depends(get_db)):
     _require(user, "erp")
     try:
-        transfers.unscan(db, _batch(db, batch_id), devolucao)
+        transfers.unscan(db, _batch(db, batch_id), peca)
     except transfers.TransferError as exc:
         return _back_lotes(erro=str(exc))
     return _back_lotes(ok="Peça tirada do lote")
@@ -963,8 +980,8 @@ def back_close(batch_id: uuid.UUID, user: User = Depends(current_user), db: Sess
         transfers.close_back_batch(db, batch, user.actor)
     except transfers.TransferError as exc:
         return _back_lotes(erro=str(exc))
-    return _back_lotes(ok=f"Lote de volta {batch.number} fechado com {batch.pieces} peças. Emita a NF de "
-                          "transferência na conta 2 do Olist, sem lançar estoque, e informe o número.")
+    return _back_lotes(ok=f"Lote de volta {batch.number} fechado com {batch.pieces} peças. Em alguns minutos a NF de "
+                          "transferência aparece em rascunho na conta 2 do Olist: confira e emita sem lançar estoque.")
 
 
 @router.post("/lotes/volta/{batch_id}/nf")

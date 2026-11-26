@@ -25,7 +25,7 @@ ROLES = {
 _OPERATOR = {"inspect", "media", "note", "decide", "erp"}
 PERMISSIONS = {
     "operador": _OPERATOR,
-    "gestor": _OPERATOR | {"users", "reports"},
+    "gestor": _OPERATOR | {"users", "reports", "erp_review"},
 }
 
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}

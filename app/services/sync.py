@@ -35,8 +35,11 @@ class SyncResult:
 
 def effective_status(ret: Return, status: str) -> str:
     """A Shopee deixa a devolução em PROCESSING ("aguardando envio") mesmo depois que o pacote chega:
-    com o rastreio dizendo entregue, ela fica como "Pacote entregue" para a loja poder responder."""
-    if ret.platform == Platform.SHOPEE and status == ReturnStatus.AWAITING_BUYER_SHIPMENT and ret.logistics_status == "delivered":
+    com o rastreio dizendo entregue, ou já conferida na bancada (o rastreio dos Correios às vezes não atualiza),
+    ela fica como "Pacote entregue" para a loja poder responder ou contestar dentro do prazo."""
+    if ret.platform == Platform.SHOPEE and status == ReturnStatus.AWAITING_BUYER_SHIPMENT and (
+        ret.logistics_status == "delivered" or ret.received_at is not None
+    ):
         return ReturnStatus.RECEIVED
     return status
 

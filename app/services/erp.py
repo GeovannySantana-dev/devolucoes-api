@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Settings, get_settings
 from ..enums import EventType, ItemCondition, Platform, ReturnKind, ReturnStatus, ReturnType
-from ..erp.nfe_xml import find_sale_xml
+from ..erp.nfe_xml import find_sale_keys_by_order, find_sale_xml
 from ..erp.olist import OlistClient, OlistError, invoice_state, is_undelivered, unwrap_items
 from ..models import Return, ReturnEvent, ReturnItem, ReturnReasonRule, Store
 from .costs import compute_costs
@@ -142,6 +142,8 @@ def link_return(db: Session, ret: Return, client: OlistClient | None = None) -> 
         if summary := client.find_order_by_ecommerce_number(number):
             break
     if not summary:
+        if _link_sale_without_order(db, ret, client):
+            return
         raise ErpError(f"Pedido {ret.external_order_id} não encontrado no Olist", 404)
     order = client.get_order(str(summary["id"]))
 
@@ -164,6 +166,59 @@ def link_return(db: Session, ret: Return, client: OlistClient | None = None) -> 
     db.commit()
 
 
+def _link_sale_without_order(db: Session, ret: Return, client: OlistClient) -> bool:
+    """Pedido que não existe no Olist (apagado na limpeza de 10/11, ou nunca importado): acha a NF de venda.
+
+    Primeiro a nota do Olist pelo nº do pedido do marketplace; se ela também foi apagada, o XML guardado (só a chave
+    fica gravada e a nota de devolução é montada a partir do XML, em load_sale_invoice).
+    """
+    notas: dict[str, dict[str, Any]] = {}
+    for number in _ecommerce_numbers(ret):
+        for n in client.find_sale_invoices_by_ecommerce(number):
+            if invoice_state(n) == "authorized":
+                notas[str(n.get("id"))] = n
+    if len(notas) > 1:
+        raise ErpError(
+            f"Pedido {ret.external_order_id} não existe no Olist e tem {len(notas)} NFs de venda autorizadas "
+            f"({', '.join(str(n.get('numero')) for n in notas.values())}): confira qual vale",
+            409,
+        )
+    if notas:
+        nota = next(iter(notas.values()))
+        ret.erp_sale_invoice_id = str(nota.get("id"))
+        ret.erp_sale_invoice_key = client.get_invoice(ret.erp_sale_invoice_id).get("chave_acesso") or None
+        if not ret.erp_sale_invoice_key:
+            raise ErpError(f"NF de venda {nota.get('numero')} sem chave de acesso no Olist", 409)
+        ret.erp_last_error = None
+        _event(
+            ret,
+            EventType.ERP_LINKED,
+            f"Pedido não existe no Olist; NF de venda nº {nota.get('numero')} encontrada pelo nº do pedido",
+            erp_sale_invoice_id=ret.erp_sale_invoice_id,
+        )
+        db.commit()
+        return True
+    keys = find_sale_keys_by_order(get_settings().olist_sale_xml_zips, _ecommerce_numbers(ret))
+    if not keys:
+        return False
+    if len(keys) > 1:  # venda cancelada e refeita, por exemplo: melhor parar do que escolher a nota errada
+        raise ErpError(
+            f"Pedido {ret.external_order_id} não existe mais no Olist e tem {len(keys)} NFs de venda nos XMLs "
+            "guardados: confira qual vale",
+            409,
+        )
+    ret.erp_sale_invoice_key = keys[0]
+    ret.erp_last_error = None
+    _event(
+        ret,
+        EventType.ERP_LINKED,
+        "Pedido não existe mais no Olist; NF de venda encontrada nos XMLs guardados",
+        erp_sale_invoice_key=keys[0],
+    )
+    db.commit()
+    return True
+
+
 def link_pending(db: Session) -> None:
     """Job: vincula devoluções recentes que ainda não têm pedido do Olist."""
     s = get_settings()
@@ -171,11 +226,14 @@ def link_pending(db: Session) -> None:
         select(Return)
         .where(
             Return.erp_order_id.is_(None),
+            Return.erp_sale_invoice_key.is_(None),  # vinculada pelo XML guardado: o pedido não existe mais
             Return.external_order_id.is_not(None),
             Return.status != ReturnStatus.CANCELLED,
             Return.requested_at >= datetime.now(UTC) - timedelta(days=60),
         )
-        .order_by(Return.requested_at.desc())
+        # As já recebidas primeiro: são as que precisam de NF. Antes, só as 20 mais recentes eram tentadas e uma
+        # recebida mais antiga sem pedido no Olist nunca voltava a ser procurada.
+        .order_by(Return.received_at.is_(None), Return.requested_at.desc())
         .limit(s.olist_link_batch_size)
     ).all()
     for ret in pending:
@@ -366,6 +424,35 @@ def load_sale_invoice(client: OlistClient, ret: Return) -> dict[str, Any]:
     return sale
 
 
+def fill_missing_skus(ret: Return, sale_invoice: dict[str, Any]) -> list[tuple[str, str]]:
+    """Completa o SKU do item devolvido pela NF de venda, só quando não há dúvida.
+
+    - Devolução de um item só, de uma venda de um produto só: a peça é a da venda, qualquer que seja o SKU que o
+      marketplace mandou (anúncio da Shopee sem SKU; anúncio da Shein com SKU antigo, "VA-LISTRADO").
+    - Venda com vários produtos: só o SKU pai com uma única variação na venda ("VA-LISTRADO" -> "VA-LISTRADO-M").
+    Devolve [(SKU antigo, SKU novo)] do que mudou.
+    """
+    sold = [str(i.get("codigo") or "").strip() for i in unwrap_items(sale_invoice)]
+    codes = set(filter(None, sold))
+    changed = []
+    for item in ret.items:
+        sku = str(item.seller_sku or "").strip()
+        if sku in codes:
+            continue
+        if len(ret.items) == 1 and len(codes) == 1:
+            new = next(iter(codes))
+        elif not sku:
+            continue
+        else:
+            options = [c for c in codes if c.upper().startswith(sku.upper() + "-")]
+            if len(options) != 1:
+                continue
+            new = options[0]
+        changed.append((sku, new))
+        item.seller_sku = new
+    return changed
+
+
 def create_return_invoice(db: Session, ret: Return, actor: str | None = None) -> None:
     s = get_settings()
     client = get_olist_client()
@@ -381,10 +468,13 @@ def create_return_invoice(db: Session, ret: Return, actor: str | None = None) ->
 
     if not ret.erp_sale_invoice_key:
         link_return(db, ret, client)
-    if not ret.erp_sale_invoice_id or not ret.erp_sale_invoice_key:
+    if not ret.erp_sale_invoice_key:  # só a chave: a venda vem do XML guardado
         raise ErpError("Pedido sem NF de venda autorizada no Olist", 409)
 
     sale = load_sale_invoice(client, ret)
+    for before, after in fill_missing_skus(ret, sale):
+        _event(ret, EventType.NOTE, f"SKU do item completado pela NF de venda: {before or '(vazio)'} -> {after}",
+               actor=actor)
     if _link_entry_invoice_of_sale(db, ret, client, sale, actor):
         return
     nota = build_return_invoice(ret, sale, s, datetime.now(ZoneInfo(s.timezone)).date())
@@ -455,6 +545,39 @@ def _adopt_entry_invoice(db: Session, ret: Return, existing: list[dict[str, Any]
     db.commit()
 
 
+OTHER_PURCHASE = "outra_compra_conferida"
+
+
+def _reviewed_other_purchases(ret: Return) -> set[str]:
+    """NFs de outra venda que o gestor já conferiu como outra compra do cliente (evento com a lista)."""
+    numbers: set[str] = set()
+    for e in getattr(ret, "events", None) or []:
+        numbers.update(str(n) for n in ((getattr(e, "payload", None) or {}).get(OTHER_PURCHASE) or []))
+    return numbers
+
+
+def release_other_purchase(db: Session, ret: Return, actor: str | None) -> list[str]:
+    """Libera a trava "mesma peça em outra venda" depois da conferência no Olist.
+
+    O cliente pode ter comprado e devolvido a mesma peça duas vezes. Fica registrado quem conferiu e quais notas;
+    a próxima tentativa (rotina ou botão) ignora só essas notas e continua checando as outras.
+    """
+    m = re.search(r"outra venda \(([^)]+)\)", ret.erp_last_error or "")
+    if not m:
+        raise ErpError("Esta devolução não está parada pela trava de mesma peça em outra venda", 409)
+    numbers = [n.strip() for n in m.group(1).split(",") if n.strip()]
+    _event(
+        ret,
+        EventType.NOTE,
+        f"Conferido no Olist: a NF {', '.join(numbers)} é de outra compra do cliente. Emissão liberada",
+        actor=actor,
+        **{OTHER_PURCHASE: numbers},
+    )
+    ret.erp_last_error = None
+    db.commit()
+    return numbers
+
+
 def _link_entry_invoice_of_sale(
     db: Session, ret: Return, client: OlistClient, sale: dict[str, Any], actor: str | None
 ) -> bool:
@@ -469,6 +592,7 @@ def _link_entry_invoice_of_sale(
         # Sem CPF/CNPJ não dá para achar nota emitida em massa sem o nº do pedido: melhor parar do que duplicar
         raise ErpError("NF de venda sem CPF/CNPJ do cliente: confira no Olist se já existe NF de devolução", 409)
     skus = {str(i.seller_sku).strip() for i in ret.items}
+    reviewed = _reviewed_other_purchases(ret)
     suspicious: list[str] = []
     for nota in client.find_entry_invoices_by_document(document):
         state = invoice_state(nota)
@@ -481,6 +605,8 @@ def _link_entry_invoice_of_sale(
         if state != "authorized" or client.invoice_references(str(nota.get("id")), ret.erp_sale_invoice_key):
             _adopt_entry_invoice(db, ret, [nota], actor)
             return True
+        if str(nota.get("numero")) in reviewed:  # o gestor conferiu: é de outra compra do mesmo cliente
+            continue
         suspicious.append(str(nota.get("numero")))
     if suspicious:
         raise ErpError(
@@ -872,12 +998,18 @@ def process_received(db: Session, ret: Return, actor: str | None = None) -> None
         _record_error(db, ret, exc)
 
 
+# Erros do Olist que passam sozinhos: limite de requisições (6) e espaço da conta cheio (7, em 19/11 travou 28 notas
+# até alguém liberar espaço). A devolução continua na fila e é tentada de novo na próxima rodada.
+TEMPORARY_ERRORS = ("erro 6", "erro 7")
+STORAGE_FULL = "erro 7"
+
+
 def create_pending_invoices(db: Session, limit: int = 40) -> dict[str, int]:
     """Job: cria o rascunho da NF de devolução das conferidas sem nota, fora do clique da conferência.
 
     Assim a operadora não espera o Olist ao confirmar. Só rascunho (modo draft): a autorização na Sefaz é feita
     depois da validação. Quem deu erro (venda apagada, SKU diferente...) fica com o erro e sai da fila; erro de
-    limite do Olist volta na próxima rodada.
+    limite ou de espaço cheio no Olist volta na próxima rodada.
     """
     if get_settings().olist_invoice_mode == "off":
         return {}
@@ -889,7 +1021,7 @@ def create_pending_invoices(db: Session, limit: int = 40) -> dict[str, int]:
             Return.handled_outside_at.is_(None),
             func.coalesce(Return.received_by, "") != "teste-api",
             or_(Return.erp_return_invoice_id.is_(None), Return.erp_return_invoice_status == "cancelled"),
-            or_(Return.erp_last_error.is_(None), Return.erp_last_error.like("%erro 6%")),
+            or_(Return.erp_last_error.is_(None), *[Return.erp_last_error.like(f"%{t}%") for t in TEMPORARY_ERRORS]),
         ).order_by(Return.received_at).limit(limit)
     ).all()
     result = {"criadas": 0, "erros": 0}
@@ -901,11 +1033,14 @@ def create_pending_invoices(db: Session, limit: int = 40) -> dict[str, int]:
             db.rollback()
             _record_error(db, ret, exc)
             result["erros"] += 1
+            if STORAGE_FULL in str(exc):  # conta cheia: as próximas dariam o mesmo erro
+                result["espaco_cheio"] = 1
+                break
         time.sleep(2)  # o token do Olist é o mesmo das outras rotinas
     return result
 
 
-RETRYABLE = ("erro 6", "instável", "instavel", "Tentativas", "conexão")
+RETRYABLE = ("erro 6", "erro 7", "instável", "instavel", "Tentativas", "conexão")
 
 
 def check_return_invoice(client: OlistClient, ret: Return) -> list[str]:

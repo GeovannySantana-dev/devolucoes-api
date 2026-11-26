@@ -103,6 +103,32 @@ def _index(zips: str) -> dict[str, tuple[str, str]]:
     return index
 
 
+XPED = re.compile(rb"<xPed>\s*([^<]+?)\s*</xPed>")
+
+
+@lru_cache(maxsize=4)
+def _order_index(zips: str) -> dict[str, tuple[str, ...]]:
+    """nº do pedido do marketplace (<xPed>) -> chaves das NFs de venda. Lê todos os XMLs uma vez por processo."""
+    index: dict[str, set[str]] = {}
+    for path in (p.strip() for p in zips.split(";") if p.strip()):
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                m = KEY.search(name.rsplit("/", 1)[-1])
+                if not (m and name.lower().endswith(".xml")):
+                    continue
+                for order in set(XPED.findall(z.read(name))):
+                    index.setdefault(order.decode("utf-8", "ignore"), set()).add(m.group(1))
+    return {order: tuple(sorted(keys)) for order, keys in index.items()}
+
+
+def find_sale_keys_by_order(zips: str, numbers: list[str]) -> list[str]:
+    """Chaves das NFs de venda guardadas para o pedido: serve quando o pedido foi apagado do Olist."""
+    if not zips:
+        return []
+    index = _order_index(zips)
+    return sorted({key for n in numbers if n for key in index.get(str(n).strip(), ())})
+
+
 def find_sale_xml(zips: str, key: str | None) -> dict[str, Any] | None:
     if not zips or not key:
         return None

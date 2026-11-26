@@ -251,11 +251,17 @@
   <h2>Olist</h2>
   <dl class="facts">
     <div><dt>Pedido Olist</dt><dd>{{ ret.erp_order_number or 'Não vinculado' }}</dd></div>
-    <div><dt>NF de venda</dt><dd>{{ 'Encontrada' if ret.erp_sale_invoice_id else '—' }}</dd></div>
+    <div><dt>NF de venda</dt><dd>{{ 'Encontrada' if ret.erp_sale_invoice_id else ('XML guardado' if ret.erp_sale_invoice_key else '—') }}</dd></div>
     <div><dt>NF de devolução</dt><dd>{{ ret.erp_return_invoice_status|invoice }}{% if ret.erp_return_invoice_number %} · nº {{ ret.erp_return_invoice_number }}{% endif %}</dd></div>
     <div><dt>Estoque</dt><dd>{{ ret.erp_stock_status|stock }}</dd></div>
   </dl>
   {% if ret.erp_last_error %}<p class="flash flash-bad small">{{ ret.erp_last_error }}</p>{% endif %}
+  {% if ret.erp_last_error and 'para outra venda (' in ret.erp_last_error and can('erp_review') %}
+  <form method="post" action="/app/devolucoes/{{ ret.id }}/olist/liberar-outra-compra" class="stack" data-busy>
+    <p class="small muted">Se a outra nota é de outra compra do mesmo cliente (ele comprou e devolveu a peça duas vezes), libere a emissão.</p>
+    <button class="btn btn-small" type="submit" data-confirm="Você conferiu no Olist que a outra nota é de outra venda do mesmo cliente?">Conferido: é outra compra</button>
+  </form>
+  {% endif %}
   {% if can('erp') %}
   <div class="row wrap">
     {% if not ret.erp_order_id %}

@@ -20,7 +20,7 @@ from .db import new_session
 from .routers import auth_mercadolivre, auth_shein, auth_shopee, auth_tiktok, integration, reports, returns, stores, webhooks
 from .routers import erp as erp_router
 from .routers import jobs
-from .services import erp
+from .services import erp, transfers
 from .services.sync import sync_all
 from .services.tokens import refresh_expiring_tokens
 from .services.tracking import refresh_shopee_tracking
@@ -58,6 +58,8 @@ async def lifespan(app: FastAPI):
                 _job(erp.link_pending), "interval", minutes=settings.sync_interval_minutes, id="olist_link", max_instances=1
             )
             scheduler.add_job(_job(erp.check_invoices), "interval", minutes=10, id="olist_invoices", max_instances=1)
+            scheduler.add_job(_job(transfers.process_transfer_invoices), "interval", minutes=10,
+                              id="transfer_invoices", max_instances=1)
             if settings.olist_import_undelivered:
                 scheduler.add_job(
                     _job(erp.import_undelivered), "interval", minutes=30, id="olist_undelivered", max_instances=1

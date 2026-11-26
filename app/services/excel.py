@@ -224,7 +224,7 @@ def build_transfer_xlsx(batch_number: int | str, rows: list[dict[str, Any]], ret
     """Lista do lote de transferência SP -> MS: peças por SKU (para a NF) e as devoluções de origem."""
     wb = Workbook()
     money = "#,##0.00"
-    _sheet(wb, f"Lote {batch_number}", ["SKU", "Produto", "Variação", "Quantidade", "Valor (R$)", "Pedidos"],
+    _sheet(wb, f"Lote {batch_number}", ["SKU", "Produto", "Variação", "Quantidade", "Valor na NF (R$ 40/peça)", "Pedidos"],
            [[r["sku"], r["name"], r["variant"], r["quantity"], r["amount"], ", ".join(r["orders"])] for r in rows],
            formats={5: money}, widths={1: 22, 2: 50, 3: 18, 6: 40}, first=True)
     _sheet(wb, "Devoluções", ["Marketplace", "Pedido", "NF de devolução", "Conferida em"],
