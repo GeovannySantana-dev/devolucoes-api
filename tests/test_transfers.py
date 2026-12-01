@@ -327,3 +327,58 @@ def test_destination_entry_imports_xml_without_stock(monkeypatch):
     b2 = TransferBatch(number=2, direction="to_ms", erp_invoice_id="9", erp_invoice_status="authorized")
     transfers.import_into_destination(_DB(), b2)
     assert b2.dest_entry_id == "existente"
+
+
+def _lost_response_case(notes):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y")
+
+    class _Timeout(_Sender):
+        def create_invoice(self, nota):
+            raise OlistError("Falha de conexão com Olist: The read operation timed out")
+
+        def call(self, method, **params):
+            return {"notas_fiscais": [{"nota_fiscal": {"id": i, "numero": n, "data_emissao": today, "valor": "40.00",
+                                                       "situacao": "1"}} for i, n in notes]}
+
+    b = TransferBatch(number=3, direction="to_ms", status="closed", amount=Decimal("40"))
+    b.returns = [_ret("A1", ("SKU-1", 1, "100"))]
+    return b, _Timeout()
+
+
+def test_transfer_invoice_timeout_adopts_the_note_the_olist_created():
+    b, sender = _lost_response_case([("88", "100116")])
+    transfers.create_transfer_invoice(_DB(), b, sender, {"cpf_cnpj": "12345678000271"})
+    assert b.erp_invoice_id == "88" and b.erp_invoice_number == "100116"
+
+
+def test_transfer_invoice_stops_when_olist_has_two_equal_drafts():
+    # 01/12: o Olist criou a nota duas vezes (100116 e 100117); o app não pode escolher uma e seguir
+    b, sender = _lost_response_case([("88", "100116"), ("89", "100117")])
+    with pytest.raises(transfers.TransferError, match="100116, 100117"):
+        transfers.create_transfer_invoice(_DB(), b, sender, {"cpf_cnpj": "12345678000271"})
+    assert b.erp_invoice_id is None
+
+
+def test_invoice_creation_is_not_retried_after_timeout(monkeypatch):
+    import httpx
+
+    from app.erp.olist import OlistClient
+
+    posts = []
+
+    class _Http:
+        def post(self, url, data=None, **kw):
+            posts.append(kw.get("timeout"))
+            raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr("app.erp.olist.time.sleep", lambda s: None)
+    client = OlistClient("t", "https://x", http=_Http())
+    with pytest.raises(OlistError, match="conexão"):
+        client.create_invoice({"tipo": "S"})
+    assert posts == [180]  # uma tentativa só, com tempo maior
+    posts.clear()
+    with pytest.raises(OlistError):
+        client.call("produtos.pesquisa.php", pesquisa="x")
+    assert len(posts) == 3  # consultas continuam com novas tentativas

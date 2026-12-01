@@ -38,24 +38,31 @@ class OlistClient:
         self.http = http or httpx.Client(timeout=30)
         self.max_retries = max_retries
 
-    def call(self, endpoint: str, **params: Any) -> dict[str, Any] | None:
-        """Chama o endpoint e devolve `retorno`. None quando o Olist responde 'sem registros'."""
+    def call(self, endpoint: str, _retries: int | None = None, _timeout: float | None = None,
+             **params: Any) -> dict[str, Any] | None:
+        """Chama o endpoint e devolve `retorno`. None quando o Olist responde 'sem registros'.
+
+        `_retries=1` para chamadas que criam algo: repetir depois de um tempo esgotado pode criar duas vezes (o Olist
+        termina a primeira mesmo sem responder a tempo).
+        """
         if not self.token:
             raise OlistError("OLIST_API_TOKEN não configurado")
         data = {"token": self.token, "formato": "json"}
         data.update({k: v if isinstance(v, str) else str(v) for k, v in params.items() if v is not None})
+        retries = _retries or self.max_retries
+        extra = {"timeout": _timeout} if _timeout else {}
 
-        for attempt in range(1, self.max_retries + 1):
+        for attempt in range(1, retries + 1):
             try:
-                resp = self.http.post(f"{self.base_url}/{endpoint}", data=data)
+                resp = self.http.post(f"{self.base_url}/{endpoint}", data=data, **extra)
             except httpx.TransportError as exc:
-                if attempt == self.max_retries:
+                if attempt == retries:
                     raise OlistError(f"Falha de conexão com Olist: {exc}") from exc
                 time.sleep(2**attempt)
                 continue
 
             if resp.status_code == 429 or resp.status_code >= 500:
-                if attempt == self.max_retries:
+                if attempt == retries:
                     raise OlistError(f"Olist HTTP {resp.status_code}")
                 time.sleep(2**attempt)
                 continue
@@ -70,7 +77,7 @@ class OlistClient:
             code = _int(ret.get("codigo_erro"))
             if code == NO_RECORDS:
                 return None
-            if code == RATE_LIMITED and attempt < self.max_retries:
+            if code == RATE_LIMITED and attempt < retries:
                 time.sleep(10 * attempt)
                 continue
             erros = "; ".join(e.get("erro", "") for e in ret.get("erros") or [] if isinstance(e, dict))
@@ -218,8 +225,12 @@ class OlistClient:
         return self.call("incluir.nota.xml.php", xml=xml, lancar_estoque="S" if post_stock else "N") or {}
 
     def create_invoice(self, nota_fiscal: dict[str, Any]) -> dict[str, Any]:
+        # Uma tentativa só, com tempo maior: nota com centenas de itens demora, e repetir criava a nota duas vezes
+        # (lote 3, 01/12: NFs 100116 e 100117). Quem chama confere no Olist se a nota foi criada.
         ret = self.call(
             "nota.fiscal.incluir.php",
+            _retries=1,
+            _timeout=180,
             nota=json.dumps({"nota_fiscal": nota_fiscal}, ensure_ascii=False),
         )
         # O Olist devolve `registros` como lista [{"registro": {...}}] ou como objeto {"registro": {...}}

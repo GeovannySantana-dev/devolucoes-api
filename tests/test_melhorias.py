@@ -1,5 +1,6 @@
 """Custos por modelo (tela do gestor), nome das lojas, perda por modelo e comprador reincidente."""
 
+import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -101,3 +102,23 @@ def test_screens_render():
     lst = _render("reincidentes.html", gestor, p=p, buyers_list=[{"platform": "shopee", "returns": [ret, other], "mismatch": 1}],
                   repeat_min=3)
     assert "01/10/2026 a 28/10/2026" in lst and "Comprador 1 · Shopee · 2 devoluções" in lst
+
+
+def test_repeat_buyer_counts_orders_not_return_requests():
+    from types import SimpleNamespace as NS
+
+    from sqlalchemy.dialects import postgresql
+
+    # O comprador abriu, cancelou e abriu de novo a devolução do MESMO pedido: é uma devolução só
+    a = NS(external_order_id="P1", id=1)
+    b = NS(external_order_id="P1", id=2)
+    c = NS(external_order_id="P2", id=3)
+    d = NS(external_order_id=None, id=4)
+    assert buyers._one_per_order([a, b, c, d]) == [a, c, d]
+
+    stmts = []
+    db = NS(scalars=lambda stmt: stmts.append(stmt) or NS(all=lambda: [c, b]))
+    ret = Return(id=uuid.uuid4(), buyer_key="shopee:x", external_order_id="P1")
+    assert buyers.others(db, ret) == [c, b]
+    sql = str(stmts[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "'cancelled'" in sql and "'P1'" in sql  # sem canceladas e sem o próprio pedido

@@ -1000,7 +1000,9 @@ def process_received(db: Session, ret: Return, actor: str | None = None) -> None
 
 # Erros do Olist que passam sozinhos: limite de requisições (6) e espaço da conta cheio (7, em 19/11 travou 28 notas
 # até alguém liberar espaço). A devolução continua na fila e é tentada de novo na próxima rodada.
-TEMPORARY_ERRORS = ("erro 6", "erro 7")
+# Falha de conexão também: a criação da nota não é repetida na hora, e a próxima rodada procura no Olist a nota que
+# pode ter sido criada antes de criar outra (_link_existing_entry_invoice).
+TEMPORARY_ERRORS = ("erro 6", "erro 7", "Falha de conexão")
 STORAGE_FULL = "erro 7"
 
 

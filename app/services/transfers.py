@@ -488,9 +488,19 @@ def create_transfer_invoice(db: Session, batch: TransferBatch, sender: OlistClie
     try:
         registro = sender.create_invoice(nota)
     except OlistError as exc:
-        # A primeira chamada pode ter criado a nota e a resposta se perdido: a repetição volta "duplicidade"
-        if "duplicidade" not in str(exc).lower() or not (registro := _find_created(sender, dest, batch)):
+        # A nota pode ter sido criada e a resposta se perdido (tempo esgotado), ou o Olist acusar duplicidade:
+        # procura o rascunho do lote no Olist antes de desistir. Nunca cria outra por conta própria.
+        text_ = str(exc).lower()
+        if "duplicidade" not in text_ and "conexão" not in text_:
             raise
+        found = _find_created(sender, dest, batch)
+        if len(found) > 1:
+            numeros = ", ".join(str(n.get("numero")) for n in found)
+            raise TransferError(f"O Olist ficou com {len(found)} rascunhos iguais para o lote {batch.number} "
+                                f"(NFs {numeros}): exclua os repetidos no Olist e deixe um só") from exc
+        if not found:
+            raise
+        registro = found[0]
     batch.erp_invoice_id = str(registro["id"])
     batch.erp_invoice_number = str(registro.get("numero") or "") or None
     batch.erp_invoice_status = "draft"
@@ -498,17 +508,18 @@ def create_transfer_invoice(db: Session, batch: TransferBatch, sender: OlistClie
     db.commit()
 
 
-def _find_created(sender: OlistClient, dest: dict[str, Any], batch: TransferBatch) -> dict[str, Any] | None:
-    """A nota do lote que já está no Olist: mesmo destinatário, de hoje, ainda pendente e com o valor do lote."""
+def _find_created(sender: OlistClient, dest: dict[str, Any], batch: TransferBatch) -> list[dict[str, Any]]:
+    """As notas do lote que já estão no Olist: mesmo destinatário, de hoje, ainda pendentes e com o valor do lote."""
     doc = "".join(ch for ch in str(dest.get("cpf_cnpj") or "") if ch.isdigit())
     today = datetime.now(ZoneInfo(get_settings().timezone)).strftime("%d/%m/%Y")
     found = (sender.call("notas.fiscais.pesquisa.php", cpf_cnpj=doc) or {}).get("notas_fiscais") or []
+    out = []
     for wrapper in found:
         n = wrapper.get("nota_fiscal", wrapper)
         if (n.get("data_emissao") == today and invoice_state(n) == "draft"
                 and Decimal(str(n.get("valor") or 0)) == Decimal(batch.amount or 0)):
-            return n
-    return None
+            out.append(n)
+    return out
 
 
 def check_transfer_invoice(batch: TransferBatch, nota: dict[str, Any]) -> list[str]:
