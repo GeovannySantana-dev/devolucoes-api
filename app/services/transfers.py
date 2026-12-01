@@ -31,7 +31,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from ..config import get_settings
 from ..enums import EventType, ItemCondition
@@ -254,7 +255,8 @@ def in_ms(db: Session) -> list[Return]:
         .join(TransferBatch, Return.transfer_batch_id == TransferBatch.id)
         .where(TransferBatch.status == "stocked", TransferBatch.direction == TO_MS,
                Return.item_condition == ItemCondition.RESALE, Return.handled_outside_at.is_(None))
-        .options(selectinload(Return.items))
+        # São quase 2 mil devoluções: o JSON bruto da plataforma (raw) não é usado aqui e pesa a maior parte
+        .options(defer(Return.raw), selectinload(Return.items).defer(ReturnItem.raw))
         .order_by(Return.received_at)
     ))
 
@@ -266,6 +268,8 @@ def ms_items(db: Session) -> list[tuple[ReturnItem, int]]:
     out = []
     for ret in in_ms(db):
         for item in ret.items:
+            # Liga o item à devolução já carregada: sem isso, item.ret virava uma consulta por peça (~1 min na tela)
+            set_committed_value(item, "ret", ret)
             left = (item.quantity or 1) - used.get(item.id, 0)
             if left > 0:
                 out.append((item, left))
