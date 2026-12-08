@@ -107,6 +107,22 @@ def test_processing_waiting_seller_response_needs_action():
     assert map_status("PROCESSING", None, "PENDING_RESPOND") == ReturnStatus.PENDING_REVIEW
 
 
+def test_pending_respond_without_proposal_waits_for_buyer_shipment():
+    r = {**SAMPLE_RETURN, "status": "PROCESSING", "negotiation_status": "PENDING_RESPOND",
+         "negotiation": {"latest_solution": ""}, "return_ship_due_date": 1797285343}
+    r.pop("logistics_status", None)
+    assert map_return(r).status == ReturnStatus.AWAITING_BUYER_SHIPMENT
+
+
+def test_pending_respond_with_proposal_or_no_shipping_still_needs_decision():
+    base = {**SAMPLE_RETURN, "status": "PROCESSING", "negotiation_status": "PENDING_RESPOND"}
+    base.pop("logistics_status", None)
+    with_proposal = {**base, "negotiation": {"latest_solution": "PARTIAL_REFUND"}, "return_ship_due_date": 1797285343}
+    no_shipping = {**base, "negotiation": {"latest_solution": ""}, "return_ship_due_date": 0}
+    assert map_return(with_proposal).status == ReturnStatus.PENDING_REVIEW
+    assert map_return(no_shipping).status == ReturnStatus.PENDING_REVIEW
+
+
 RULES = [("defeito", "defect", 10), ("danificado", "defect", 10), ("não serviu", "resale", 50),
          ("errado", "resale", 60), ("arrependimento", "resale", 60)]
 

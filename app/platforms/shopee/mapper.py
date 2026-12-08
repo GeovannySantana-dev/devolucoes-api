@@ -74,6 +74,20 @@ def map_status(status: str | None, logistics_status: str | None, negotiation_sta
     return mapped
 
 
+def negotiation_pending(r: dict[str, Any]) -> str | None:
+    """Desde 12/2026 a Shopee abre várias devoluções com negotiation_status=PENDING_RESPOND: a loja tem
+    ~2 dias para propor acordo; sem resposta, a Shopee aprova sozinha e o comprador posta. Sem proposta na
+    mesa e com o prazo de postagem do comprador já definido, não há decisão a tomar antes de o pacote chegar."""
+    negotiation = r.get("negotiation_status")
+    if (
+        negotiation == "PENDING_RESPOND"
+        and not (r.get("negotiation") or {}).get("latest_solution")
+        and r.get("return_ship_due_date")
+    ):
+        return None
+    return negotiation
+
+
 def map_return(r: dict[str, Any]) -> NormalizedReturn:
     status = r.get("status")
     logistics = r.get("logistics_status")
@@ -103,7 +117,7 @@ def map_return(r: dict[str, Any]) -> NormalizedReturn:
         external_return_id=str(r["return_sn"]),
         external_order_id=r.get("order_sn"),
         return_type=ReturnType.RETURN_AND_REFUND if r.get("needs_logistics") else ReturnType.REFUND_ONLY,
-        status=map_status(status, logistics, r.get("negotiation_status")),
+        status=map_status(status, logistics, negotiation_pending(r)),
         platform_status=f"{status} / {logistics}" if logistics else status,
         reason_code=reason,
         # Motivo padronizado (agrupa nos relatórios); o comentário livre do comprador fica em raw.text_reason

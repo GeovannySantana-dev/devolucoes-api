@@ -314,7 +314,13 @@ def _tab_conditions(tab: str) -> list:
     now = datetime.now(UTC)
     if tab == "decidir":
         # No TikTok, "a caminho" também aceita ação, mas a loja só decide quando o pacote chega: fica em "conferir"
-        return [Return.status.in_((ReturnStatus.PENDING_REVIEW, ReturnStatus.RECEIVED))]
+        return [
+            Return.status.in_((ReturnStatus.PENDING_REVIEW, ReturnStatus.RECEIVED)),
+            Return.handled_outside_at.is_(None),
+            # Já conferida e com o prazo da plataforma encerrado: não há mais o que decidir (segue em "Vencidas").
+            # Ex.: Mercado Livre não reenvia reclamações fechadas, e a devolução ficaria parada aqui.
+            ~(Return.received_at.is_not(None) & (Return.action_deadline < now)),
+        ]
     if tab == "vencidas":
         return [Return.status.in_(ACTIONABLE_STATUSES), Return.action_deadline < now]
     if tab == "conferir":
