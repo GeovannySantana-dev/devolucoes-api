@@ -15,7 +15,7 @@ conferiu. Roda nas rotinas:
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..enums import EventType, ItemCondition, Platform, ReturnStatus
@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 LOOKBACK = timedelta(days=30)
 RETRY_EVERY = timedelta(hours=6)
+MAX_FAILURES = 4  # o ML recusa sempre (ex.: revisão já fechada por ele): para de insistir
 ACTION = "ml_review_ok"
 
 
@@ -40,6 +41,18 @@ def _review_event(ok: bool, since: datetime | None = None):
     return exists().where(*conds)
 
 
+def _failures():
+    return (
+        select(func.count())
+        .where(
+            ReturnEvent.return_id == Return.id,
+            ReturnEvent.payload["action"].astext == ACTION,
+            ReturnEvent.payload["ok"].as_boolean().is_(False),
+        )
+        .scalar_subquery()
+    )
+
+
 def pending_reviews(db: Session, limit: int = 30) -> list[Return]:
     now = datetime.now(UTC)
     return list(db.scalars(
@@ -52,6 +65,9 @@ def pending_reviews(db: Session, limit: int = 30) -> list[Return]:
             Return.status.in_((ReturnStatus.RECEIVED, ReturnStatus.IN_TRANSIT)),
             ~_review_event(True),
             ~_review_event(False, now - RETRY_EVERY),
+            # Prazo da revisão encerrado: o ML já considerou que chegou como esperado, não há o que enviar
+            or_(Return.action_deadline.is_(None), Return.action_deadline > now),
+            _failures() < MAX_FAILURES,
         )
         .order_by(Return.received_at)
         .limit(limit)
